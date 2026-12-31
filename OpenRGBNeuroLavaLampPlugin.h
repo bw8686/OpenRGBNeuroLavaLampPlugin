@@ -4,6 +4,7 @@
 #include "OpenRGBPluginInterface.h"
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QtPlugin>
 #include <QWidget>
@@ -34,6 +35,9 @@ public:
     void                SettingsManagerUpdated(unsigned int update_reason) override;
 
     static OpenRGBPluginAPIInterface* RMPointer;
+
+private:
+    QPointer<QWidget>   widget;
 };
 
 #endif // OPENRGBNEUROLAVALAMPPLUGIN_H
