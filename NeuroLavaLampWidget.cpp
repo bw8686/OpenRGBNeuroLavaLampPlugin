@@ -13,14 +13,28 @@
 #include <QLabel>
 #include <QTabWidget>
 #include <QComboBox>
+#include <QDateTime>
+#include <QProcessEnvironment>
+#include <QUrl>
 #include "SettingsManager.h"
 
 using json = nlohmann::json;
 
+static QString curlExecutable()
+{
+#ifdef Q_OS_WIN
+    return QStringLiteral("curl.exe");
+#else
+    return QStringLiteral("curl");
+#endif
+}
+
 NeuroLavaLampWidget::NeuroLavaLampWidget(OpenRGBPluginAPIInterface* api, QWidget *parent)
     : QWidget(parent)
     , plugin_api(api)
-    , sse_reply(nullptr)
+    , poll_process(nullptr)
+    , schedule_process(nullptr)
+    , sse_process(nullptr)
     , is_live(false)
 {
     layout = new QHBoxLayout(this);
@@ -135,12 +149,6 @@ NeuroLavaLampWidget::NeuroLavaLampWidget(OpenRGBPluginAPIInterface* api, QWidget
 
     right_layout->addWidget(devices_group);
 
-    network_manager = new QNetworkAccessManager(this);
-    connect(network_manager, &QNetworkAccessManager::finished, this, &NeuroLavaLampWidget::onNetworkReply);
-    
-    schedule_network_manager = new QNetworkAccessManager(this);
-    connect(schedule_network_manager, &QNetworkAccessManager::finished, this, &NeuroLavaLampWidget::onScheduleReply);
-
     poll_timer = new QTimer(this);
     connect(poll_timer, &QTimer::timeout, this, &NeuroLavaLampWidget::pollApi);
     poll_timer->start(offline_interval_input->value());
@@ -167,6 +175,10 @@ NeuroLavaLampWidget::NeuroLavaLampWidget(OpenRGBPluginAPIInterface* api, QWidget
 
 NeuroLavaLampWidget::~NeuroLavaLampWidget()
 {
+    stopProcess(sse_process);
+    stopProcess(poll_process);
+    stopProcess(schedule_process);
+
     // Restore devices if we are closing while live
     if (is_live) {
         for (const auto& item : device_items) {
@@ -275,7 +287,7 @@ void NeuroLavaLampWidget::onSettingsChanged()
     saveSettings();
     
     // Only restart SSE if the URL actually changed (or if it's dead)
-    if (!sse_reply || sse_url_input->text() != sse_reply->url().toString()) {
+    if (!sse_process || sse_process->state() == QProcess::NotRunning || sse_url_input->text().trimmed() != current_sse_url) {
         startSseConnection();
     }
     
@@ -448,17 +460,80 @@ void NeuroLavaLampWidget::refreshDeviceLiveState(RGBControllerInterface* dev)
     }
 }
 
+QProcess* NeuroLavaLampWidget::createCurlProcess()
+{
+    QProcess* proc = new QProcess(this);
+#ifdef Q_OS_LINUX
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    if (env.contains("APPIMAGE") || env.contains("APPDIR")) {
+        QString appdir = env.value("APPDIR");
+        QString ldPath = env.value("LD_LIBRARY_PATH");
+        if (!ldPath.isEmpty()) {
+            QStringList parts = ldPath.split(':', Qt::SkipEmptyParts);
+            QStringList filtered;
+            for (const QString& p : parts) {
+                if (appdir.isEmpty() || !p.startsWith(appdir)) {
+                    filtered.append(p);
+                }
+            }
+            if (filtered.isEmpty()) {
+                env.remove("LD_LIBRARY_PATH");
+            } else {
+                env.insert("LD_LIBRARY_PATH", filtered.join(':'));
+            }
+        }
+        proc->setProcessEnvironment(env);
+    }
+#endif
+    return proc;
+}
+
+void NeuroLavaLampWidget::stopProcess(QProcess*& proc)
+{
+    if (!proc) return;
+    QProcess* p = proc;
+    proc = nullptr;
+    p->disconnect(this);
+    if (p->state() != QProcess::NotRunning) {
+        p->kill();
+        p->waitForFinished(500);
+    }
+    p->deleteLater();
+}
+
 void NeuroLavaLampWidget::pollApi()
 {
     // Check if SSE is alive. If not, try to restart it.
-    if (!sse_reply || sse_reply->error() != QNetworkReply::NoError || !sse_reply->isOpen()) {
+    if (!sse_process || sse_process->state() == QProcess::NotRunning) {
         startSseConnection();
         
         // Fallback polling request while SSE is down
-        QString baseUrl = url_input->text();
-        QUrl url(baseUrl);
-        QNetworkRequest request(url);
-        network_manager->get(request);
+        if (!poll_process || poll_process->state() == QProcess::NotRunning) {
+            QString baseUrl = url_input->text().trimmed();
+            QUrl url(baseUrl);
+            if (url.isValid() && (url.scheme() == "http" || url.scheme() == "https")) {
+                poll_process = createCurlProcess();
+                connect(poll_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                        this, &NeuroLavaLampWidget::onPollFinished);
+                connect(poll_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+                    if (err != QProcess::FailedToStart) return;
+                    QProcess* proc = qobject_cast<QProcess*>(sender());
+                    if (proc) {
+                        if (proc == poll_process) {
+                            poll_process = nullptr;
+                        }
+                        status_label->setText("Neuro Lava Lamp: Network Error");
+                        proc->deleteLater();
+                    }
+                });
+                poll_process->start(curlExecutable(), {
+                    "-sS", "-L", "-f",
+                    "--connect-timeout", "10",
+                    "--max-time", "15",
+                    "--", baseUrl
+                });
+            }
+        }
     }
 
     if (is_live) {
@@ -478,20 +553,22 @@ void NeuroLavaLampWidget::pollApi()
     }
 }
 
-void NeuroLavaLampWidget::onNetworkReply(QNetworkReply* reply)
+void NeuroLavaLampWidget::onPollFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
-    if (reply == sse_reply) {
-        return; // Handled by SSE readyRead and finished slots
+    QProcess* proc = qobject_cast<QProcess*>(sender());
+    if (!proc) return;
+    if (proc == poll_process) {
+        poll_process = nullptr;
     }
 
-    if (reply->error() != QNetworkReply::NoError) {
+    if (exitStatus != QProcess::NormalExit || exitCode != 0) {
         status_label->setText("Neuro Lava Lamp: Network Error");
-        reply->deleteLater();
+        proc->deleteLater();
         return;
     }
 
-    QByteArray response_data = reply->readAll();
-    reply->deleteLater();
+    QByteArray response_data = proc->readAllStandardOutput();
+    proc->deleteLater();
 
     current_connection_mode = "HTTP Polling";
     processEventData(response_data);
@@ -499,24 +576,59 @@ void NeuroLavaLampWidget::onNetworkReply(QNetworkReply* reply)
 
 void NeuroLavaLampWidget::fetchSchedule()
 {
-    QString schedule_url = schedule_url_input->text();
+    QString schedule_url = schedule_url_input->text().trimmed();
     if (schedule_url.isEmpty()) return;
     
-    QNetworkRequest request((QUrl(schedule_url)));
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setRawHeader("Accept", "application/json");
-    schedule_network_manager->get(request);
+    QUrl url(schedule_url);
+    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https")) return;
+
+    if (schedule_process && schedule_process->state() != QProcess::NotRunning) {
+        return;
+    }
+
+    schedule_process = createCurlProcess();
+    connect(schedule_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, &NeuroLavaLampWidget::onScheduleFinished);
+    connect(schedule_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) return;
+        QProcess* proc = qobject_cast<QProcess*>(sender());
+        if (proc) {
+            if (proc == schedule_process) {
+                schedule_process = nullptr;
+            }
+            schedule_status_label->setText(QString("Schedule: Fetch failed — %1").arg(proc->errorString()));
+            proc->deleteLater();
+        }
+    });
+    schedule_process->start(curlExecutable(), {
+        "-sS", "-L", "-f",
+        "--connect-timeout", "10",
+        "--max-time", "15",
+        "-H", "Accept: application/json",
+        "--", schedule_url
+    });
 }
 
-void NeuroLavaLampWidget::onScheduleReply(QNetworkReply* reply)
+void NeuroLavaLampWidget::onScheduleFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
-    reply->deleteLater();
-    if (reply->error() != QNetworkReply::NoError) {
-        schedule_status_label->setText(QString("Schedule: Fetch failed — %1").arg(reply->errorString()));
+    QProcess* proc = qobject_cast<QProcess*>(sender());
+    if (!proc) return;
+    if (proc == schedule_process) {
+        schedule_process = nullptr;
+    }
+
+    if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+        QString errMsg = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+        if (errMsg.isEmpty()) {
+            errMsg = QString("exit code %1").arg(exitCode);
+        }
+        schedule_status_label->setText(QString("Schedule: Fetch failed — %1").arg(errMsg));
+        proc->deleteLater();
         return;
     }
     
-    QByteArray response_data = reply->readAll();
+    QByteArray response_data = proc->readAllStandardOutput();
+    proc->deleteLater();
     
     try {
         json j = json::parse(response_data.toStdString());
@@ -761,28 +873,37 @@ void NeuroLavaLampWidget::processEventData(const QByteArray& data)
 
 void NeuroLavaLampWidget::startSseConnection()
 {
-    if (sse_reply) {
-        sse_reply->abort();
-        sse_reply->deleteLater();
-        sse_reply = nullptr;
-    }
+    stopProcess(sse_process);
     sse_buffer.clear();
 
-    QString baseUrl = sse_url_input->text();
+    current_sse_url = sse_url_input->text().trimmed();
+    QUrl url(current_sse_url);
+    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https")) {
+        return;
+    }
 
-    QUrl url(baseUrl);
-    QNetworkRequest request(url);
-    request.setRawHeader("Accept", "text/event-stream");
-    
-    sse_reply = network_manager->get(request);
-    connect(sse_reply, &QNetworkReply::readyRead, this, &NeuroLavaLampWidget::onSseReadyRead);
-    connect(sse_reply, &QNetworkReply::finished, this, &NeuroLavaLampWidget::onSseFinished);
+    sse_process = createCurlProcess();
+    connect(sse_process, &QProcess::readyReadStandardOutput, this, &NeuroLavaLampWidget::onSseReadyRead);
+    connect(sse_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, &NeuroLavaLampWidget::onSseFinished);
+    connect(sse_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            onSseFinished();
+        }
+    });
+    sse_process->start(curlExecutable(), {
+        "-sS", "-N", "-L", "-f",
+        "--connect-timeout", "10",
+        "-H", "Accept: text/event-stream",
+        "--", current_sse_url
+    });
 }
 
 void NeuroLavaLampWidget::onSseReadyRead()
 {
-    if (!sse_reply) return;
-    sse_buffer.append(sse_reply->readAll());
+    if (!sse_process || sender() != sse_process) return;
+    sse_buffer.append(sse_process->readAllStandardOutput());
+    sse_buffer.replace("\r\n", "\n");
 
     int index = -1;
     while ((index = sse_buffer.indexOf("\n\n")) != -1) {
@@ -804,10 +925,12 @@ void NeuroLavaLampWidget::onSseReadyRead()
 
 void NeuroLavaLampWidget::onSseFinished()
 {
-    if (sse_reply) {
-        sse_reply->deleteLater();
-        sse_reply = nullptr;
+    QProcess* proc = qobject_cast<QProcess*>(sender());
+    if (!proc) return;
+    if (proc == sse_process) {
+        sse_process = nullptr;
     }
+    proc->deleteLater();
 }
 
 void NeuroLavaLampWidget::setEffectsPluginDeviceState(const DeviceItem& item, bool restoring)

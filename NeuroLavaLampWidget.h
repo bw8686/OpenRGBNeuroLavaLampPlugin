@@ -1,8 +1,7 @@
 #pragma once
 
 #include <QWidget>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
+#include <QProcess>
 #include <QTimer>
 #include <QMap>
 #include <QVBoxLayout>
@@ -50,14 +49,14 @@ private slots:
     
     void startSseConnection();
     void pollApi();
-    void onNetworkReply(QNetworkReply* reply);
+    void onPollFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void onSseReadyRead();
     void onSseFinished();
     void onSettingsChanged();
     void onSelectAllClicked();
     
     void fetchSchedule();
-    void onScheduleReply(QNetworkReply* reply);
+    void onScheduleFinished(int exitCode, QProcess::ExitStatus exitStatus);
     
     void animationLoop();
     void onDeviceCheckboxToggled(bool checked, RGBControllerInterface* dev);
@@ -70,13 +69,16 @@ private:
     void processEventData(const QByteArray& data);
     
     void setEffectsPluginDeviceState(const DeviceItem& item, bool restoring);
+    QProcess* createCurlProcess();
+    void stopProcess(QProcess*& proc);
 
     OpenRGBPluginAPIInterface* plugin_api;
-    QNetworkAccessManager* network_manager;
-    QNetworkAccessManager* schedule_network_manager;
+    QProcess* poll_process;
+    QProcess* schedule_process;
     QTimer* poll_timer;
     
-    QNetworkReply* sse_reply;
+    QProcess* sse_process;
+    QString current_sse_url;
     QByteArray sse_buffer;
     
     QHBoxLayout* layout;

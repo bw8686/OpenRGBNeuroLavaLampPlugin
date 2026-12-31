@@ -9,7 +9,6 @@ QT +=                                                                           
     core                                                                                        \
     gui                                                                                         \
     widgets                                                                                     \
-    network                                                                                     \
 
 DEFINES += OPENRGBNEUROLAVALAMPPLUGIN_LIBRARY
 TEMPLATE = lib
